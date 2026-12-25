@@ -1,0 +1,81 @@
+x-app: &app
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-cinema}:${POSTGRES_PASSWORD:-cinema}@db:5432/${POSTGRES_DB:-cinema}
+    REDIS_URL: redis://redis:6379/0
+    ENV_FILE: /keys/cinema.env
+  volumes:
+    - cinema_keys:/keys:ro
+  depends_on:
+    init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cinema}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cinema}
+      POSTGRES_DB: ${POSTGRES_DB:-cinema}
+    volumes:
+      - cinema_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  init:
+    <<: *app
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - cinema_keys:/keys
+    command:
+      - python
+      - -c
+      - |
+        import base64, os, secrets
+        from pathlib import Path
+        from alembic import command
+        from alembic.config import Config
+
+        path = Path(os.environ["ENV_FILE"])
+        if not path.exists():
+            os.umask(0o077)
+            key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+            temp = path.with_suffix(".tmp")
+            temp.write_text(f"SECRET_KEY={secrets.token_urlsafe(48)}\nENCRYPTION_KEY={key}\n")
+            temp.replace(path)
+        command.upgrade(Config("alembic.ini"), "head")
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${API_PORT:-8010}:8000"
+
+  worker:
+    <<: *app
+    command: celery -A src.tasks:celery_app worker --loglevel=INFO --concurrency=2
+
+  beat:
+    <<: *app
+    command: celery -A src.tasks:celery_app beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+
+volumes:
+  cinema_keys:
+  cinema_db:
